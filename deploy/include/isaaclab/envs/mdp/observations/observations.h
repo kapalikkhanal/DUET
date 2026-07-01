@@ -122,6 +122,52 @@ REGISTER_OBSERVATION(velocity_commands)
     return obs;
 }
 
+REGISTER_OBSERVATION(base_height_command)
+{
+    // Target base (pelvis) height, driven by the remote D-pad:
+    //   Up   = stand taller (ramp toward hi)
+    //   Down = squat lower  (ramp toward lo)
+    // The target integrates while a key is held and persists across control
+    // steps (single-robot deploy), so the height stays where the user left it.
+    auto & joystick = env->robot->data.joystick;
+    const auto cfg = env->cfg["commands"]["base_height"]["range"];
+    const float lo = cfg[0].as<float>();
+    const float hi = cfg[1].as<float>();
+
+    static float target = hi;                       // start standing
+    const float ADJ_RATE = 0.40f;                   // m/s — how fast Up/Down move the target
+    const float adj_step = ADJ_RATE * env->step_dt;
+    if (joystick->up.pressed)   target += adj_step;
+    if (joystick->down.pressed) target -= adj_step;
+    if (joystick->left.pressed) target = 0.60f;  // half-squat preset (walk-band floor)
+    target = std::clamp(target, lo, hi);
+
+    // Velocity/height decoupling (Run-7 walk band): the policy learned to WALK at
+    // any height in [WALK_MIN, hi] and to squat deeper only while standing still.
+    // So while a locomotion command is active, clamp the target up to WALK_MIN --
+    // the robot still walks at the user's commanded height (e.g. 0.62) but never
+    // deep-folds while walking. The deep-squat target is remembered, resumes on stop.
+    float cmd_target = target;
+    const float WALK_MIN = 0.60f;  // matches BaseHeightCommandCfg.walk_min_height
+    const float DEAD = 0.05f;
+    if (std::fabs(joystick->ly()) > DEAD ||
+        std::fabs(joystick->lx()) > DEAD ||
+        std::fabs(joystick->rx()) > DEAD) {
+        cmd_target = std::max(target, WALK_MIN);
+    }
+
+    // Velocity-limited ramp so the squat glides smoothly instead of jumping.
+    // Persists across control steps. Tune RATE (m/s) for a faster/slower squat.
+    static float h = hi;
+    const float RATE = 0.40f;
+    const float max_step = RATE * env->step_dt;
+    const float err = cmd_target - h;
+    if (std::fabs(err) <= max_step) h = cmd_target;
+    else h += std::copysign(max_step, err);
+
+    return std::vector<float>{ h };
+}
+
 REGISTER_OBSERVATION(gait_phase)
 {
     float period = params["period"].as<float>();

@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <vector>
+#include <chrono>
+
 #include "FSMState.h"
 #include "isaaclab/envs/mdp/actions/joint_actions.h"
 #include "isaaclab/envs/mdp/terminations.h"
@@ -61,6 +64,17 @@ private:
 
     std::thread policy_thread;
     bool policy_thread_running = false;
+
+    // Upper-body (arm) targets from the IL / GR00T manipulation policy. These are
+    // published as a LowCmd on a SEPARATE topic ("rt/arm_targets") so they do not
+    // collide with this controller's single rt/lowcmd writer. When the stream is
+    // fresh the arm joints follow these targets; otherwise they hold the default
+    // (carry) pose. A velocity-limited ramp smooths the carry <-> IL handoff.
+    std::shared_ptr<unitree::robot::g1::subscription::LowCmd> arm_sub_;
+    std::vector<float> arm_q_applied_;
+    bool arm_ramp_init_ = false;
+    bool arm_first_run_ = true;
+    std::chrono::steady_clock::time_point arm_last_tp_;
 };
 
 REGISTER_FSM(State_RLBase)

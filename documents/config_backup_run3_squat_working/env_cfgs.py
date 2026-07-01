@@ -1,0 +1,283 @@
+"""Unitree G1-23DOF velocity environment configurations."""
+
+from src.assets.robots import (
+  G1_23DOF_ACTION_SCALE,
+  get_g1_23dof_robot_cfg,
+)
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs import mdp as envs_mdp
+from mjlab.envs.mdp.actions import JointPositionActionCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg, RayCastSensorCfg
+from mjlab.tasks.velocity import mdp
+from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
+from mjlab.envs.mdp import dr
+from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from src.tasks.loco_manip.velocity_env_cfg import make_velocity_env_cfg
+import src.tasks.loco_manip.mdp as lm_mdp
+from src.tasks.loco_manip.mdp import BaseHeightCommandCfg, UpperBodyPoseActionCfg
+
+
+# Joint partition for the loco-manipulation carve-out.
+# The RL policy controls the lower body (12 legs + waist_yaw = 13 joints); the
+# arms (5 joints/side: shoulder p/r/y, elbow, wrist_roll) are driven externally.
+LOWER_BODY_ACTUATORS = (
+  r".*_hip_pitch_joint",
+  r".*_hip_roll_joint",
+  r".*_hip_yaw_joint",
+  r".*_knee_joint",
+  r".*_ankle_pitch_joint",
+  r".*_ankle_roll_joint",
+  r"waist_yaw_joint",
+)
+ARM_JOINTS = (
+  r".*_shoulder_pitch_joint",
+  r".*_shoulder_roll_joint",
+  r".*_shoulder_yaw_joint",
+  r".*_elbow_joint",
+  r".*_wrist_roll_joint",
+)
+_ARM_TOKENS = ("shoulder", "elbow", "wrist")
+
+
+def unitree_g1_23dof_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Create Unitree G1-23DOF rough terrain velocity configuration."""
+  cfg = make_velocity_env_cfg()
+
+  cfg.sim.mujoco.ccd_iterations = 500
+  cfg.sim.contact_sensor_maxmatch = 500
+  cfg.sim.nconmax = 48
+
+  cfg.scene.entities = {"robot": get_g1_23dof_robot_cfg()}
+
+  # Set raycast sensor frame to G1-23DOF pelvis.
+  for sensor in cfg.scene.sensors or ():
+    if sensor.name == "terrain_scan":
+      assert isinstance(sensor, RayCastSensorCfg)
+      sensor.frame.name = "pelvis"
+
+  site_names = ("left_foot", "right_foot")
+  geom_names = tuple(
+    f"{side}_foot{i}_collision" for side in ("left", "right") for i in range(1, 8)
+  )
+
+  feet_ground_cfg = ContactSensorCfg(
+    name="feet_ground_contact",
+    primary=ContactMatch(
+      mode="subtree",
+      pattern=r"^(left_ankle_roll_link|right_ankle_roll_link)$",
+      entity="robot",
+    ),
+    secondary=ContactMatch(mode="body", pattern="terrain"),
+    fields=("found", "force"),
+    reduce="netforce",
+    num_slots=1,
+    track_air_time=True,
+  )
+  self_collision_cfg = ContactSensorCfg(
+    name="self_collision",
+    primary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
+    secondary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
+    fields=("found", "force"),
+    reduce="none",
+    num_slots=1,
+    history_length=4,
+  )
+  cfg.scene.sensors = (cfg.scene.sensors or ()) + (
+    feet_ground_cfg,
+    self_collision_cfg,
+  )
+
+  if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
+    cfg.scene.terrain.terrain_generator.curriculum = True
+
+  # Carve out the upper body: the RL policy controls only the lower body
+  # (legs + waist_yaw). The arm joints are driven externally -- by a randomized
+  # pose curriculum during training, and by the IL manipulation policy at deploy.
+  joint_pos_action = cfg.actions["joint_pos"]
+  assert isinstance(joint_pos_action, JointPositionActionCfg)
+  joint_pos_action.actuator_names = LOWER_BODY_ACTUATORS
+  joint_pos_action.scale = {
+    k: v
+    for k, v in G1_23DOF_ACTION_SCALE.items()
+    if not any(tok in k for tok in _ARM_TOKENS)
+  }
+  cfg.actions["upper_body_pose"] = UpperBodyPoseActionCfg(
+    entity_name="robot",
+    joint_names=ARM_JOINTS,
+  )
+
+  cfg.viewer.body_name = "torso_link"
+
+  twist_cmd = cfg.commands["twist"]
+  assert isinstance(twist_cmd, UniformVelocityCommandCfg)
+  twist_cmd.viz.z_offset = 1.15
+  # ~1/3 of envs stand still (matching HOMIE's squat split): these are the envs
+  # where BaseHeightCommand actually commands a squat (decoupled from walking).
+  twist_cmd.rel_standing_envs = 0.3
+
+  # Target base-height (squat) command + observation, so the robot can lower
+  # itself to reach low objects while staying balanced.
+  cfg.commands["base_height"] = BaseHeightCommandCfg(
+    entity_name="robot",
+    resampling_time_range=(3.0, 8.0),
+    # HOMIE trains a 0.5 m crouch depth (standing 0.74 -> floor 0.24). Applied to
+    # this robot's 0.78 m standing height that is a floor of 0.28 m -- less strict
+    # than the near-kinematic-limit 0.20 m and the depth HOMIE shows is trainable.
+    height_range=(0.28, 0.78),
+  )
+  for _group in ("actor", "critic"):
+    cfg.observations[_group].terms["height_command"] = ObservationTermCfg(
+      func=lm_mdp.generated_commands,
+      params={"command_name": "base_height"},
+    )
+
+  cfg.observations["critic"].terms["foot_height"].params[
+    "asset_cfg"
+  ].site_names = site_names
+
+  cfg.events["foot_friction"].params["asset_cfg"].geom_names = geom_names
+  cfg.events["base_com"].params["asset_cfg"].body_names = ("torso_link",)
+
+  # The pose reward only regularizes the RL-controlled lower body. Arm joints are
+  # driven externally (curriculum / IL), so they are excluded here.
+  # Rationale for std values:
+  # - Knees/hip_pitch get the loosest std to allow natural leg bending during stride.
+  # - Hip roll/yaw stay tighter to prevent excessive lateral sway and keep gait stable.
+  # - Ankle roll is very tight for balance; ankle pitch looser for foot clearance.
+  # - Waist yaw stays tight to keep the torso facing forward.
+  # Running values are ~1.5-2x walking values to accommodate larger motion range.
+  cfg.rewards["pose"].params["asset_cfg"].joint_names = LOWER_BODY_ACTUATORS
+  # Standing std: loose on the squat joints (hip_pitch/knee/ankle_pitch) so the
+  # legs are free to bend when a low base-height (squat) is commanded; tight on
+  # the lateral/yaw joints to preserve balance. Squat depth is driven by the
+  # track_base_height reward rather than by pose regularization.
+  cfg.rewards["pose"].params["std_standing"] = {
+    r".*hip_pitch.*": 0.8,
+    r".*knee.*": 0.8,
+    r".*ankle_pitch.*": 0.4,
+    r".*hip_roll.*": 0.05,
+    r".*hip_yaw.*": 0.05,
+    r".*ankle_roll.*": 0.05,
+    r".*waist_yaw.*": 0.05,
+  }
+  cfg.rewards["pose"].params["std_walking"] = {
+    r".*hip_pitch.*": 0.5,
+    r".*hip_roll.*": 0.15,
+    r".*hip_yaw.*": 0.15,
+    r".*knee.*": 0.5,
+    r".*ankle_pitch.*": 0.15,
+    r".*ankle_roll.*": 0.1,
+    r".*waist_yaw.*": 0.15,
+  }
+  cfg.rewards["pose"].params["std_running"] = {
+    r".*hip_pitch.*": 0.5,
+    r".*hip_roll.*": 0.25,
+    r".*hip_yaw.*": 0.25,
+    r".*knee.*": 0.5,
+    r".*ankle_pitch.*": 0.25,
+    r".*ankle_roll.*": 0.1,
+    r".*waist_yaw.*": 0.25,
+  }
+
+  cfg.rewards["body_orientation_l2"].params["asset_cfg"].body_names = ("torso_link",)
+  cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = ("torso_link",)
+  cfg.rewards["foot_clearance"].params["asset_cfg"].site_names = site_names
+  cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
+  # Deep squats (down to 0.20 m) inherently fold the thighs against the torso /
+  # each other, producing soft self-contacts. Soften this penalty (lower weight,
+  # higher force threshold) so it only flags hard collisions and does not fight
+  # the required squat.
+  cfg.rewards["self_collisions"] = RewardTermCfg(
+    func=mdp.self_collision_cost,
+    weight=-0.25,
+    params={"sensor_name": self_collision_cfg.name, "force_threshold": 50.0},
+  )
+
+  # Track the commanded base height (squat).
+  cfg.rewards["track_base_height"] = RewardTermCfg(
+    func=lm_mdp.track_base_height,
+    weight=2.0,
+    params={
+      "command_name": "base_height",
+      "ankle_sole_distance": 0.02,
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names),
+    },
+  )
+
+  # The arms intentionally move (curriculum / IL) even at zero velocity command,
+  # so stand_still must only penalize lower-body motion. It is also disabled while
+  # squatting (HOMIE-style height gate) so the bent-leg posture is not punished.
+  cfg.rewards["stand_still"].params["asset_cfg"].joint_names = LOWER_BODY_ACTUATORS
+  cfg.rewards["stand_still"].params["height_command_name"] = "base_height"
+  cfg.rewards["stand_still"].params["height_standing_threshold"] = 0.75
+
+  # Randomized hand payload (the carried cube) so the legs stay robust to a load.
+  cfg.events["hand_payload"] = EventTermCfg(
+    mode="reset",
+    func=dr.body_mass,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", body_names=(r".*_wrist_roll_rubber_hand",)),
+      "operation": "add",
+      "ranges": (0.0, 0.5),
+    },
+  )
+
+  # Apply play mode overrides.
+  if play:
+    # Effectively infinite episode length.
+    cfg.episode_length_s = int(1e9)
+
+    cfg.observations["actor"].enable_corruption = False
+    cfg.events.pop("push_robot", None)
+    cfg.curriculum = {}
+    cfg.events["randomize_terrain"] = EventTermCfg(
+      func=envs_mdp.randomize_terrain,
+      mode="reset",
+      params={},
+    )
+
+    if cfg.scene.terrain is not None:
+      if cfg.scene.terrain.terrain_generator is not None:
+        cfg.scene.terrain.terrain_generator.curriculum = False
+        cfg.scene.terrain.terrain_generator.num_cols = 5
+        cfg.scene.terrain.terrain_generator.num_rows = 5
+        cfg.scene.terrain.terrain_generator.border_width = 10.0
+
+  return cfg
+
+
+def unitree_g1_23dof_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Create Unitree G1-23DOF flat terrain velocity configuration."""
+  cfg = unitree_g1_23dof_rough_env_cfg(play=play)
+
+  cfg.sim.njmax = 300
+  cfg.sim.mujoco.ccd_iterations = 50
+  cfg.sim.contact_sensor_maxmatch = 64
+  cfg.sim.nconmax = None
+
+  # Switch to flat terrain.
+  assert cfg.scene.terrain is not None
+  cfg.scene.terrain.terrain_type = "plane"
+  cfg.scene.terrain.terrain_generator = None
+
+  # Remove raycast sensor and height scan (no terrain to scan).
+  cfg.scene.sensors = tuple(
+    s for s in (cfg.scene.sensors or ()) if s.name != "terrain_scan"
+  )
+  del cfg.observations["actor"].terms["height_scan"]
+  del cfg.observations["critic"].terms["height_scan"]
+
+  # Disable terrain curriculum (not present in play mode since rough clears all).
+  cfg.curriculum.pop("terrain_levels", None)
+
+  if play:
+    twist_cmd = cfg.commands["twist"]
+    assert isinstance(twist_cmd, UniformVelocityCommandCfg)
+    twist_cmd.ranges.lin_vel_x = (-0.5, 1.0)
+    twist_cmd.ranges.lin_vel_y = (-0.5, 0.5)
+    twist_cmd.ranges.ang_vel_z = (-0.5, 0.5)
+
+  return cfg

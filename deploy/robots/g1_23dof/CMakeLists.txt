@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD 17)
 find_package(Boost REQUIRED COMPONENTS program_options)
 find_package(yaml-cpp REQUIRED)
 find_package(ZLIB REQUIRED)
+# Link fmt via its CMake target so the linked library matches the fmt headers
+# pulled in by spdlog. Without this, building inside a conda env (whose fmt
+# headers are newer, e.g. v12) while the bare `fmt` name resolves to the older
+# system libfmt causes undefined `fmt::vNN::...` reference errors.
+find_package(fmt REQUIRED)
 
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     set(ONNXRUNTIME_DIR "${PROJECT_SOURCE_DIR}/../../thirdparty/onnxruntime-linux-x64-1.22.0")
@@ -35,7 +40,7 @@ link_libraries(
   pthread
   Boost::program_options
   yaml-cpp
-  fmt
+  fmt::fmt
   ${ONNXRUNTIME_DIR}/lib/libonnxruntime.so.1.22.0
   cnpy_lib
   ZLIB::ZLIB

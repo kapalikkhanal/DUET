@@ -8,13 +8,14 @@ FSM:
       id: 3
       type: RLBase
 
-    Mimic_Dance1_subject2:
-      id: 5
-      type: Mimic
+    # Mimic_Dance1_subject2:   # disabled: requires dance1_subject2.npz (not present)
+    #   id: 5
+    #   type: Mimic
 
   Passive:
     transitions: 
       FixStand: LT + up.on_pressed
+      # FixStand: F1.on_pressed 
     mode: [
       1,1,1,1,1,1,
       1,1,1,1,1,1,
@@ -32,6 +33,8 @@ FSM:
   FixStand:
     transitions: 
       Passive: LT + B.on_pressed
+      # Passive: start.on_pressed
+      # Velocity: F2.on_pressed 
       Velocity: RT + A.on_pressed
     kp: [
       100., 100., 100., 150., 40., 40.,
@@ -60,15 +63,5 @@ FSM:
   Velocity:
     transitions: 
       Passive: LT + B.on_pressed
-      Mimic_Dance1_subject2: RB + A.on_pressed
+      # Passive: start.on_pressed 
     policy_dir: config/policy/velocity
-
-  Mimic_Dance1_subject2:
-    transitions:
-      Passive: LT + B.on_pressed
-      Velocity: RT + A.on_pressed
-
-    motion_file: config/policy/mimic/dance1_subject2/params/dance1_subject2.npz
-    policy_dir: config/policy/mimic/dance1_subject2/
-    time_start: 0.0
-    time_end: 500.0
