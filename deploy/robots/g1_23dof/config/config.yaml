@@ -14,8 +14,8 @@ FSM:
 
   Passive:
     transitions: 
-      FixStand: LT + up.on_pressed
-      # FixStand: F1.on_pressed 
+      # FixStand: LT + up.on_pressed
+      FixStand: F1.on_pressed 
     mode: [
       1,1,1,1,1,1,
       1,1,1,1,1,1,
@@ -32,10 +32,10 @@ FSM:
     ]
   FixStand:
     transitions: 
-      Passive: LT + B.on_pressed
-      # Passive: start.on_pressed
-      # Velocity: F2.on_pressed 
-      Velocity: RT + A.on_pressed
+      # Passive: LT + B.on_pressed
+      Passive: start.on_pressed
+      Velocity: F2.on_pressed 
+      # Velocity: RT + A.on_pressed
     kp: [
       100., 100., 100., 150., 40., 40.,
       100., 100., 100., 150., 40., 40.,
@@ -62,6 +62,6 @@ FSM:
     ]
   Velocity:
     transitions: 
-      Passive: LT + B.on_pressed
-      # Passive: start.on_pressed 
+      # Passive: LT + B.on_pressed
+      Passive: start.on_pressed 
     policy_dir: config/policy/velocity

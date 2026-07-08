@@ -13,14 +13,28 @@ commands:
       lin_vel_y: [-0.5, 0.5]
       ang_vel_z: [-1.0, 1.0]
       heading: null
+  # Pelvis-height (squat) command. Read by the base_height_command observation.
+  # Must match BaseHeightCommandCfg.height_range in
+  # Training uses height_range (0.12 floor, 0.74 top); deployment caps/rests at
+  # 0.73 as a posture choice -- within the trained band, no retrain needed.
+  base_height:
+    # Max and resting height both 0.73 (D-pad Up won't exceed it). Floor 0.12.
+    # v4 policy is trained with this 0.73 top and no straight-knee lock, so 0.73
+    # is a lightly bent-knee stand.
+    range: [0.12, 0.73]
+    standstill: 0.73
 actions:
   JointPositionAction:
     clip: null
     joint_names: [.*]
-    scale: [0.55, 0.35, 0.55, 0.35, 0.44, 0.44, 0.55, 0.35, 0.55, 0.35, 0.44, 0.44, 0.55,
-            0.44, 0.44, 0.44, 0.44, 0.44, 0.44, 0.44, 0.44, 0.44, 0.44]
-    offset: [-0.1,0,0,0.3,-0.2,0, -0.1,0,0,0.3,-0.2,0,  0,  0.35,0.18,0,0.87,0, 0.35,-0.18,0,0.87,0]
-    joint_ids: null
+    # Loco-manip carve-out: the RL policy controls ONLY the 13 lower-body joints
+    # (12 legs + waist_yaw). The 10 arm joints are driven externally on the
+    # rt/arm_targets topic, so they are NOT policy actions. joint_ids has length
+    # 13 -> action_dim = 13, matching the ONNX output. The first 13 entries of
+    # joint_ids_map (SDK 0..12) are these lower-body motors.
+    joint_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    scale:  [0.55, 0.35, 0.55, 0.35, 0.44, 0.44, 0.55, 0.35, 0.55, 0.35, 0.44, 0.44, 0.55]
+    offset: [-0.1, 0, 0, 0.3, -0.2, 0, -0.1, 0, 0, 0.3, -0.2, 0, 0]
 observations:
   base_ang_vel:
     params: {}
@@ -57,6 +71,12 @@ observations:
   last_action:
     params: {}
     clip: null
-    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 1
+  # Loco-manip addition: 1-D pelvis-height (squat) command, appended LAST to match
+  # the training actor observation order (height_command is the final term).
+  base_height_command:
+    params: {}
+    clip: null
+    scale: [1.0]
     history_length: 1

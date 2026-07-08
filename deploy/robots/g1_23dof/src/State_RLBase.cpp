@@ -58,14 +58,46 @@ void State_RLBase::run()
     // "Active" = an IL (GR00T) message arrived within the subscriber timeout.
     const bool arm_active = !arm_sub_->isTimeout();
 
-    // Asymmetric ramp rate. While the IL stream is live, track it quickly (GR00T
-    // already velocity-limits its own output, so this is essentially transparent).
-    // When the stream STOPS (e.g. the GR00T server is killed) return to the carry
-    // pose GENTLY so the hand / Dex3 fingers are not flung into anything -- this is
-    // the finger-safe return. Tune ARM_RATE_RETURN for slower/faster homing.
+    // Remote arm-pose selection via the gamepad (imported from arm.py). A live
+    // rt/arm_targets (IL/GR00T) stream still overrides these when present.
+    //   Y : toggle DEFAULT (carry) <-> FORWARD (arms out to receive a box)
+    //   B : toggle FORWARD <-> BOX_HOLD (arms in, gripping) [only in those states]
+    {
+        auto js = env->robot->data.joystick;
+        const bool y_now = js->Y.pressed;
+        const bool b_now = js->B.pressed;
+        if (y_now && !arm_prev_y_) {
+            arm_pose_ = (arm_pose_ == ArmPose::DEFAULT) ? ArmPose::FORWARD
+                                                        : ArmPose::DEFAULT;
+        }
+        if (b_now && !arm_prev_b_) {
+            if      (arm_pose_ == ArmPose::FORWARD)  arm_pose_ = ArmPose::BOX_HOLD;
+            else if (arm_pose_ == ArmPose::BOX_HOLD) arm_pose_ = ArmPose::FORWARD;
+        }
+        arm_prev_y_ = y_now;
+        arm_prev_b_ = b_now;
+    }
+
+    // Arm-pose presets (imported from arm.py), mapped to the G1's 10 arm joints in
+    // jmap arm order [L: sh_pitch, sh_roll, sh_yaw, elbow, wrist_roll, R: ...];
+    // wrist_roll (idx 4/9) is 0. Applied only when the arm layout is the expected
+    // 10 joints, else fall back to the carry/default pose.
+    static const float POSE_FORWARD[10] = {
+        -1.35f, 0.50f, 0.0f, 0.87f, 0.0f,  -1.35f, -0.50f, 0.0f, 0.87f, 0.0f};
+    static const float POSE_BOXHOLD[10] = {
+        -1.25f, 0.00f, 0.0f, 0.70f, 0.0f,  -1.25f,  0.00f, 0.0f, 0.70f, 0.0f};
+    const bool pose_ok = (n_arm == 10);
+
+    // Ramp rate: fast+transparent while tracking IL; gentle when homing to the
+    // default/carry pose (finger-safe); moderate for a deliberate button pose.
     const float ARM_RATE_ACTIVE = 20.0f;  // rad/s, transparent tracking of IL
-    const float ARM_RATE_RETURN = 0.7f;   // rad/s, gentle homing to carry pose
-    const float max_step = (arm_active ? ARM_RATE_ACTIVE : ARM_RATE_RETURN) * dt;
+    const float ARM_RATE_RETURN = 0.7f;   // rad/s, gentle homing to default/carry
+    const float ARM_RATE_POSE   = 2.0f;   // rad/s, deliberate button-selected pose
+    float arm_rate;
+    if (arm_active)                         arm_rate = ARM_RATE_ACTIVE;
+    else if (arm_pose_ == ArmPose::DEFAULT) arm_rate = ARM_RATE_RETURN;
+    else                                    arm_rate = ARM_RATE_POSE;
+    const float max_step = arm_rate * dt;
 
     // Snapshot the IL arm command once (the DDS callback writes msg_ on another
     // thread).
@@ -88,9 +120,14 @@ void State_RLBase::run()
             lowcmd->msg_.motor_cmd()[motor].q() = action[i];
             continue;
         }
-        // Arm joint: follow IL target when live, else hold the carry pose.
+        // Arm joint: follow IL target when live, else the button-selected pose
+        // (FORWARD / BOX_HOLD), else the default carry pose.
         const int k = i - n_lower;
-        const float target = arm_active ? il_q[k] : (float)qdef[i];
+        float target;
+        if (arm_active)                                     target = il_q[k];
+        else if (pose_ok && arm_pose_ == ArmPose::FORWARD)  target = POSE_FORWARD[k];
+        else if (pose_ok && arm_pose_ == ArmPose::BOX_HOLD) target = POSE_BOXHOLD[k];
+        else                                                target = (float)qdef[i];
         const float err = target - arm_q_applied_[k];
         if (std::fabs(err) <= max_step) arm_q_applied_[k] = target;
         else arm_q_applied_[k] += std::copysign(max_step, err);

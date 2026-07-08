@@ -8,11 +8,12 @@ Keys:
   A / D       : vy left / right             (lx)
   Q / E       : wz yaw left / right         (rx)
   Space       : zero stick velocities
-  O           : stand      → ry = 0.74
-  P           : squat      → ry = 0.15
-  Y           : half-squat → ry = 0.60
-  X           : X button pulse → toggle right elbow
-  H           : B button pulse → toggle left elbow
+  Up / Down   : D-pad up/down  → raise / lower height target (hold to ramp)
+  Left        : D-pad left     → walk-height preset (0.60)
+  Right       : D-pad right    → stand preset (0.73)
+  Y           : Y button → arm toggle DEFAULT <-> FORWARD (reach out for box)
+  B           : B button → arm toggle FORWARD <-> BOX_HOLD (grip / loosen)
+  X           : X button pulse
   Ctrl-C      : quit
 """
 import time, threading, sys, termios, tty, select
@@ -27,20 +28,28 @@ PUBLISH_HZ = 100
 VX_MAX = 0.4
 VY_MAX = 0.3
 WZ_MAX = 0.6
-RY_STAND = 0.74   # Run-7 trained max (HOMIE standing height; slightly-bent knees
-                  # for stability). Must NOT exceed the trained max or the policy
-                  # gets an out-of-distribution command and won't stand cleanly.
-RY_SQUAT = 0.15   # Run-7 trained min base height (deep floor-picking squat)
+RY_STAND = 0.73   # max / default standing height, matching deploy.yaml range top
+                  # and standstill (both 0.73). Deployment posture choice; within
+                  # the trained band (training height_range top is 0.74).
+RY_SQUAT = 0.12   # trained min base height (deep floor-picking squat)
 RY_MID   = 0.60   # half-squat (60 cm) = the walk-band floor, so it can walk from here
 
 # Bit positions — verified uint16-safe
 KEY_START = 1 << 2   # bit 2
 KEY_F1    = 1 << 6   # bit 6
 KEY_F2    = 1 << 7   # bit 7
-KEY_Y     = 1 << 11   # bit 3 — Y button
-KEY_X     = 1 << 10   # bit 2 — X button
-KEY_B     = 1 << 9   # bit 1 — B button
-KEY_A     = 1 << 8   # bit 0 — A button
+KEY_Y     = 1 << 11   # bit 11 — Y button
+KEY_X     = 1 << 10   # bit 10 — X button
+KEY_B     = 1 << 9    # bit 9  — B button
+KEY_A     = 1 << 8    # bit 8  — A button
+# D-pad bits (BtnUnion layout: up=12, right=13, down=14, left=15).
+# These drive base_height_command in the C++ deploy (observations.h):
+#   hold Up/Down = raise/lower height target, Left = squat preset, Right = stand.
+KEY_UP    = 1 << 12
+KEY_RIGHT = 1 << 13
+KEY_DOWN  = 1 << 14
+KEY_LEFT  = 1 << 15
+ARROW_HOLD_S = 0.25  # keep the bit set this long after each (auto-repeated) press
 
 PULSE_FRAMES = 15
 
@@ -49,9 +58,19 @@ state = {
     "ry": RY_STAND,
     "pulse_bits": 0,
     "pulse_remaining": 0,
+    "arrow_bits": 0,
+    "arrow_until": 0.0,
     "running": True,
 }
 lock = threading.Lock()
+
+def hold_arrow(bits, label):
+    """Terminal auto-repeat refreshes this while the key is held, so the bit
+    stays set for held keys and decays ARROW_HOLD_S after release."""
+    with lock:
+        state["arrow_bits"] = bits
+        state["arrow_until"] = time.time() + ARROW_HOLD_S
+    print(f"  [{label}]")
 
 def fire_pulse(bits, label):
     with lock:
@@ -66,15 +85,29 @@ def keyboard_loop():
         tty.setcbreak(fd)
         print("Keyboard publisher running.")
         print("  1=F1(FixStand)  2=F2(Velocity)  Enter=Passive")
-        print("  WASD=move  Q/E=yaw  Space=stop  O=stand  P=squat")
-        print("  O=stand(0.74)  P=squat(0.15)  Y=half-squat(0.60)")
-        print("  Ctrl-C=quit")
-        print(f"  initial ry = {RY_STAND:.2f}\n")
+        print("  WASD=move  Q/E=yaw  Space=stop")
+        print("  Arrows: Up/Down=height  Left=walk(0.60)  Right=stand(0.73)")
+        print("  Y=arm Default/Forward  B=arm Forward/BoxHold  X=X btn")
+        print("  Ctrl-C=quit\n")
         while state["running"]:
             r, _, _ = select.select([sys.stdin], [], [], 0.05)
             if not r:
                 continue
             ch = sys.stdin.read(1)
+
+            # Arrow keys arrive as ESC [ A/B/C/D — map to D-pad button bits.
+            if ch == '\x1b':
+                seq = sys.stdin.read(2)
+                if seq == '[A':
+                    hold_arrow(KEY_UP, "UP arrow → height +")
+                elif seq == '[B':
+                    hold_arrow(KEY_DOWN, "DOWN arrow → height -")
+                elif seq == '[C':
+                    hold_arrow(KEY_RIGHT, "RIGHT arrow → STAND preset")
+                elif seq == '[D':
+                    hold_arrow(KEY_LEFT, "LEFT arrow → SQUAT preset (0.60)")
+                continue
+
             low = ch.lower()
 
             # Velocity / height
@@ -94,24 +127,14 @@ def keyboard_loop():
                 with lock:
                     state["lx"] = state["ly"] = state["rx"] = 0.0
                 print("  [SPACE] zero velocity")
+            # Gamepad face buttons — sent as real WirelessController key bits,
+            # exactly what g1_ctrl reads (Y=bit11, B=bit9, X=bit10).
             elif low == 'y':
-                state["ry"] = RY_MID
-                print(f"  [Y] HALF-SQUAT  ry={RY_MID:.2f}")
+                fire_pulse(KEY_Y, "Y → arm toggle DEFAULT/FORWARD")
             elif low == 'b':
-                fire_pulse(KEY_B, "B → close arm pose")
-
-            elif low == 'o':
-                state["ry"] = RY_STAND
-                print(f"  [O] STAND  ry={RY_STAND:.2f}")  # ry in [RY_SQUAT, RY_STAND]
-            elif low == 'p':
-                state["ry"] = RY_SQUAT
-                print(f"  [P] SQUAT  ry={RY_SQUAT:.2f}")
-
-            # In your keyboard loop, map keys to buttons:
+                fire_pulse(KEY_B, "B → arm toggle FORWARD/BOX_HOLD")
             elif low == 'x':
-                fire_pulse(KEY_X, "X → Loop")
-            elif low == 'a':
-                fire_pulse(KEY_A, "A → Loop")
+                fire_pulse(KEY_X, "X → X button")
 
 
             # FSM transitions
@@ -144,7 +167,8 @@ def main():
                 msg.ly = state["ly"]
                 msg.rx = state["rx"]
                 msg.ry = state["ry"]
-                msg.keys = state["pulse_bits"]
+                arrows = state["arrow_bits"] if time.time() < state["arrow_until"] else 0
+                msg.keys = state["pulse_bits"] | arrows
                 if state["pulse_remaining"] > 0:
                     state["pulse_remaining"] -= 1
                 else:
@@ -161,37 +185,3 @@ if __name__ == "__main__":
     main()
 
 
-
-#     REGISTER_OBSERVATION(squat_height)
-# {
-#     auto & joystick = env->robot->data.joystick;
-
-#     // Read raw user target from ry
-#     float h_target = joystick->ry();
-#     static int counter = 0;
-#     if (++counter % 50 == 0) {   // print every 50 ticks
-#         spdlog::info("squat_height: ry={:.3f} ly={:.3f} lx={:.3f} rx={:.3f}",
-#                      h_target, joystick->ly(), joystick->lx(), joystick->rx());
-#     }
-#     if (h_target < 0.20f || h_target > 1.00f) h_target = 0.78f;
-
-#     // Override to standing if any locomotion commanded
-#     const float DEAD = 0.05f;
-#     if (std::fabs(joystick->ly()) > DEAD ||
-#         std::fabs(joystick->lx()) > DEAD ||
-#         std::fabs(joystick->rx()) > DEAD) {
-#         h_target = 0.78f;
-#     }
-
-#     // Velocity-limited ramp toward target
-#     const float RATE = 0.20f;                   // m/s — tune this
-#     float err = h_target - env->squat_height_cmd;
-#     float max_step = RATE * env->step_dt;       // step_dt is usually 0.02
-#     if (std::fabs(err) <= max_step) {
-#         env->squat_height_cmd = h_target;
-#     } else {
-#         env->squat_height_cmd += std::copysign(max_step, err);
-#     }
-
-#     return std::vector<float>{ env->squat_height_cmd };
-# }

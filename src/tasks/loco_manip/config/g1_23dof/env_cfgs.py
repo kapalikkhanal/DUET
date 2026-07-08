@@ -124,11 +124,12 @@ def unitree_g1_23dof_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.commands["base_height"] = BaseHeightCommandCfg(
     entity_name="robot",
     resampling_time_range=(3.0, 8.0),
-    # Run 7: floor 0.15 (verified kinematically reachable) for deep floor-picking;
-    # top 0.74 = HOMIE's standing height (slightly-bent knees -> stable, vs the
-    # shaky near-straight 0.78). Reached via the depth curriculum. Walking is
-    # allowed in [walk_min_height (0.60), 0.74]; deep squat (<0.60) is standing-only.
-    height_range=(0.15, 0.74),
+    # floor 0.12 for deep floor-picking (below the previously-verified 0.15 --
+    # confirm kinematic reachability); top 0.73 = tallest standing height (a lightly
+    # bent knee -> stable, and matches the deployment cap/rest). Reached via the
+    # depth curriculum. Walking is allowed in [walk_min_height (0.60), 0.73]; deep
+    # squat (<0.60) is standing-only.
+    height_range=(0.12, 0.73),
   )
   for _group in ("actor", "critic"):
     cfg.observations[_group].terms["height_command"] = ObservationTermCfg(
@@ -185,6 +186,8 @@ def unitree_g1_23dof_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   }
 
   cfg.rewards["body_orientation_l2"].params["asset_cfg"].body_names = ("torso_link",)
+  # v5: stronger anti-tilt for a more upright, stable torso.
+  cfg.rewards["body_orientation_l2"].weight = -1.5
   cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = ("torso_link",)
   cfg.rewards["foot_clearance"].params["asset_cfg"].site_names = site_names
   cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
@@ -227,12 +230,34 @@ def unitree_g1_23dof_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     },
   )
 
-  # The arms intentionally move (curriculum / IL) even at zero velocity command,
-  # so stand_still must only penalize lower-body motion. It is also disabled while
-  # squatting (HOMIE-style height gate) so the bent-leg posture is not punished.
-  cfg.rewards["stand_still"].params["asset_cfg"].joint_names = LOWER_BODY_ACTUATORS
-  cfg.rewards["stand_still"].params["height_command_name"] = "base_height"
-  cfg.rewards["stand_still"].params["height_standing_threshold"] = 0.75
+  # Remove the position-based `stand_still`. It penalized deviation from the fixed,
+  # near-straight default pose whenever idle at height >= its gate, which (a) fought
+  # any commanded squat and (b) created a hard straight-vs-bent CLIFF at the gate
+  # (0.73 looked straight, 0.72 folded a lot). Idle stillness is instead handled by
+  # the motion-based squat_feet_still below, so the standing posture can be a smooth
+  # function of the commanded height -- e.g. a lightly bent knee at the 0.73 top --
+  # instead of snapping to the straight default.
+  cfg.rewards.pop("stand_still", None)
+
+  # Keep the feet planted and still whenever idle (no locomotion command), at ANY
+  # commanded height (height_threshold set above the 0.73 max so it also covers
+  # standing). Penalizes foot horizontal speed + leaving the ground, so it holds
+  # whatever posture track_base_height dictates -- lightly bent at 0.73, deep-folded
+  # at 0.12 -- WITHOUT pulling the legs toward a straight default pose. This both
+  # stops idle marching (at every height) and removes the straight-knee lock. Gated
+  # to idle only, so walking is unaffected.
+  cfg.rewards["squat_feet_still"] = RewardTermCfg(
+    func=lm_mdp.squat_feet_still,
+    weight=-0.5,
+    params={
+      "sensor_name": "feet_ground_contact",
+      "command_name": "twist",
+      "height_command_name": "base_height",
+      "height_threshold": 0.80,
+      "command_threshold": 0.1,
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names),
+    },
+  )
 
   # Counter the "baby steps" gait: full arm motion makes the policy under-track
   # commanded velocity (short, conservative strides). Push it to actually reach
@@ -241,7 +266,11 @@ def unitree_g1_23dof_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["track_linear_velocity"].weight = 1.5
   # Yaw fix: turning is the weakest axis (no arm counter-rotation), so weight it
   # up like we did for linear velocity to push tighter angular-rate tracking.
-  cfg.rewards["track_angular_velocity"].weight = 1.5
+  # v5: nudged 1.5 -> 1.75 to tighten yaw tracking (the plateau's weak axis).
+  cfg.rewards["track_angular_velocity"].weight = 1.75
+  # v5: heavier action-rate penalty for smoother, less jittery motion (sim2real
+  # + stability); base is -0.05.
+  cfg.rewards["action_rate_l2"].weight = -0.1
   cfg.rewards["feet_air_time"] = RewardTermCfg(
     func=lm_mdp.feet_air_time,
     weight=0.05,

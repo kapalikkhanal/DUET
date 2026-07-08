@@ -68,16 +68,23 @@ def track_base_height(
 ) -> torch.Tensor:
   """Reward tracking the commanded base (pelvis) height above the feet.
 
-  Base height is measured as the root link height above the higher foot, matching
-  the HOMIE squat formulation: ``exp(-4 * |base_height - h_cmd + sole_dist|)``.
-  ``asset_cfg.site_ids`` must point to the foot sites.
+  Base height is measured as the root link height above the **lower (stance) foot**:
+  ``exp(-4 * |base_height - h_cmd + sole_dist|)``, with ``asset_cfg.site_ids``
+  pointing to the foot sites.
+
+  Using the stance (lower) foot -- not the higher one -- keeps the reference
+  identical whether standing (both feet down) or walking (one foot swinging up).
+  With the higher foot as reference, the swing foot raises the reference mid-stride,
+  so the policy lifts the pelvis to hold the commanded height when it starts walking
+  and drops it again when it stops. The stance foot is always planted, so walk and
+  stand share the same height reference and the bobbing goes away.
   """
   asset: Entity = env.scene[asset_cfg.name]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
   root_z = asset.data.root_link_pos_w[:, 2]
   foot_z = asset.data.site_pos_w[:, asset_cfg.site_ids, 2]  # (num_envs, num_feet)
-  base_height = root_z - torch.max(foot_z, dim=1).values
+  base_height = root_z - torch.min(foot_z, dim=1).values
   height_error = torch.abs(base_height - command[:, 0] + ankle_sole_distance)
   return torch.exp(-height_error * 4.0)
 
@@ -495,4 +502,44 @@ def stand_still(
             # Only penalize when standing tall; squatting is exempt.
             reward *= (height_command[:, 0] >= height_standing_threshold).float()
     return reward
+
+
+def squat_feet_still(
+        env: ManagerBasedRlEnv,
+        sensor_name: str,
+        command_name: str,
+        height_command_name: str,
+        height_threshold: float = 0.60,
+        command_threshold: float = 0.1,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Keep both feet planted and still during a deep squat with no locomotion command.
+
+    Below ``height_threshold`` (the walk-band floor, 0.60) a squat is standing-only,
+    so the feet must NOT march. This penalizes each foot's horizontal speed plus a
+    unit cost for leaving the ground, but ONLY when both (a) the commanded base
+    height is below ``height_threshold`` and (b) the velocity command is ~zero.
+
+    Because it acts on foot MOTION (not joint deviation from the default pose), it
+    stops the marching without fighting the bent-leg squat posture or the (vertical)
+    squat descent -- both of which keep the feet planted and still. This is the
+    counterpart to ``stand_still`` (which is height-gated OFF while squatting).
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]  # [B, N, 2]
+    horiz_speed = torch.norm(foot_vel_xy, dim=-1)  # [B, N]
+    in_air = (sensor.data.current_contact_time <= 0.0).float()  # [B, N]
+    cost = torch.sum(horiz_speed + in_air, dim=1)  # [B]
+    command = env.command_manager.get_command(command_name)
+    if command is not None:
+        linear_norm = torch.norm(command[:, :2], dim=1)
+        angular_norm = torch.abs(command[:, 2])
+        idle = ((linear_norm + angular_norm) <= command_threshold).float()
+        cost = cost * idle
+    height_command = env.command_manager.get_command(height_command_name)
+    if height_command is not None:
+        deep_squat = (height_command[:, 0] < height_threshold).float()
+        cost = cost * deep_squat
+    return cost
 

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdio>
+
 #include "isaaclab/envs/manager_based_rl_env.h"
 
 namespace isaaclab
@@ -130,16 +132,25 @@ REGISTER_OBSERVATION(base_height_command)
     // The target integrates while a key is held and persists across control
     // steps (single-robot deploy), so the height stays where the user left it.
     auto & joystick = env->robot->data.joystick;
-    const auto cfg = env->cfg["commands"]["base_height"]["range"];
+    const auto base_height_cfg = env->cfg["commands"]["base_height"];
+    const auto cfg = base_height_cfg["range"];
     const float lo = cfg[0].as<float>();
     const float hi = cfg[1].as<float>();
+    // Resting height when idle with no D-pad input. Defaults to a hair below the
+    // 0.75 max so the standing pose sits just inside the trained band (off the
+    // exact-max edge, slightly more stable) while hi=0.75 stays reachable via
+    // D-pad Up. Falls back to hi if `standstill` is absent from the config.
+    const float standstill = base_height_cfg["standstill"]
+                                 ? base_height_cfg["standstill"].as<float>()
+                                 : hi;
 
-    static float target = hi;                       // start standing
+    static float target = standstill;               // start at the resting height
     const float ADJ_RATE = 0.40f;                   // m/s — how fast Up/Down move the target
     const float adj_step = ADJ_RATE * env->step_dt;
     if (joystick->up.pressed)   target += adj_step;
     if (joystick->down.pressed) target -= adj_step;
-    if (joystick->left.pressed) target = 0.60f;  // half-squat preset (walk-band floor)
+    if (joystick->left.pressed)  target = 0.60f;  // D-pad Left: walk-height preset (walk-band floor)
+    if (joystick->right.pressed) target = hi;     // D-pad Right: full-stand preset (top of range, 0.73)
     target = std::clamp(target, lo, hi);
 
     // Velocity/height decoupling (Run-7 walk band): the policy learned to WALK at
@@ -158,12 +169,21 @@ REGISTER_OBSERVATION(base_height_command)
 
     // Velocity-limited ramp so the squat glides smoothly instead of jumping.
     // Persists across control steps. Tune RATE (m/s) for a faster/slower squat.
-    static float h = hi;
+    static float h = standstill;
     const float RATE = 0.40f;
     const float max_step = RATE * env->step_dt;
     const float err = cmd_target - h;
     if (std::fabs(err) <= max_step) h = cmd_target;
     else h += std::copysign(max_step, err);
+
+    // Debug: print the current commanded base height, throttled to ~2 Hz
+    // (control loop is ~50 Hz, so every 25 steps).
+    static int _bh_print = 0;
+    if (++_bh_print % 25 == 0) {
+        printf("[base_height] current cmd = %.3f m  (target %.3f, walking=%s)\n",
+               h, target, (cmd_target > target + 1e-4f) ? "yes" : "no");
+        fflush(stdout);
+    }
 
     return std::vector<float>{ h };
 }
